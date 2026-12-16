@@ -163,7 +163,22 @@ earlier):
 
 | Prompt version | Frontend published (Netlify) | Backend live (Render) | Operator test sessions to exclude |
 |---|---|---|---|
-| `2.3` | to be entered once the deploy has been verified | to be entered once the deploy has been verified | `external_id` starting with `t3-` |
+| `2.3` | 2026-12-16 13:09:25 | 2026-12-16 13:12:08 | `external_id` starting with `t3-` (two sessions, below) |
+
+Notes on this deploy:
+
+- Between the two times the new frontend ran against the previous backend: sessions begun then
+  went from Begin straight to the chat and are stamped `2.2`, as before the deploy.
+- A probe at 13:11:38 was still answered by the previous backend process and the one at 13:12:08
+  by the new one; three more probes from 13:14:09 on were all answered by the new one. The
+  "two minutes" precaution above therefore ends at 13:14:08: look at any `2.3` session that has a
+  message with `created_at` before that.
+- `t3-inflight-2026-12-16`: created at about 13:09:48 under the previous backend (so stamped
+  `2.2`), two interactions before the backend switch and a third at about 13:14:50 after it; it
+  was resumed without a description, as intended. Left unfinished at 3 interactions.
+- `t3-deploy-2026-12-16`: created at about 13:15:05 through the live site in a browser (it was
+  shown a description, so it is stamped `2.3`: the low-EI, low-CI one, context `food_hedonic`),
+  10 interactions with the real model, questionnaire filled in with arbitrary answers, completed.
 
 The same endpoints work from the command line, which is convenient for scheduled pulls:
 
