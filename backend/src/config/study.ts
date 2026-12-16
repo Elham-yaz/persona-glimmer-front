@@ -12,7 +12,62 @@ export const MAX_INTERACTIONS = 10;
 // '2.2' (2026-09-14): the agent is unnamed — display_name and the shared template say
 //   "AI agent" instead of a human first name — and the post-chat survey instrument was replaced
 //   (survey_questions version '2.0'; see seeds/survey_questions.seed.ts).
-export const PROMPT_VERSION = '2.2';
+// '2.3' (deployed 2026-12-16): the EI and CI blocks of the prompt carry the researchers'
+//   definitions of each level, and the general "Always provide actionable next steps when
+//   possible" guideline is gone because the CI definitions now decide that
+//   (services/agent.service.ts). From this version on, participants are also shown a
+//   two-sentence description of their agent's type before the conversation starts (API field
+//   agent.description). All of this wording lives in config/agentProfiles.ts; none of it is
+//   seeded, so this version needs no `npm run seed`.
+// '2.3-no-intro': a session created under '2.3' by a browser that did not say it shows that
+//   description (a tab still running an older frontend). Same agent as '2.3', but the
+//   participant was not told its type. See promptVersionForNewSession below.
+export const PROMPT_VERSION = '2.3';
+
+/**
+ * How a session is served, read from its prompt_version stamp.
+ *
+ * A session is served according to the version it was created under for as long as it exists:
+ * the stamp is written once, at creation, and both the agent's prompt and the participant's
+ * screens follow it. Deploying a new version therefore never changes the agent of a
+ * conversation that has already begun, and the stamp always describes what the participant
+ * actually got.
+ */
+export interface SessionTreatment {
+  /**
+   * The agent prompt carries the researchers' EI/CI definitions (config/agentProfiles.ts).
+   * False for sessions stamped '2.2' or earlier, which keep the guidance they were created
+   * under (config/legacyAgentGuidance.ts).
+   */
+  researcherDefinitions: boolean;
+  /** The participant is shown the description of the assigned agent's type before the conversation. */
+  agentDescription: boolean;
+}
+
+/** Stamps written before the researchers' definitions and the agent description existed. */
+const VERSIONS_BEFORE_2_3: ReadonlySet<string> = new Set(['2.0', '2.1', '2.2']);
+
+/** Suffix of the stamp of a session whose browser does not show the agent description. */
+export const NO_DESCRIPTION_SUFFIX = '-no-intro';
+
+/**
+ * The stamp for a session that is being created. The frontend says in the create request
+ * whether it shows the agent description (`showsAgentDescription: true`); every frontend from
+ * '2.3' on does. A request without it comes from a tab that loaded an older frontend, which
+ * goes from Begin straight to the chat, so that session gets a stamp of its own and can be
+ * told apart in the exports.
+ */
+export function promptVersionForNewSession(clientShowsAgentDescription: boolean): string {
+  return clientShowsAgentDescription ? PROMPT_VERSION : `${PROMPT_VERSION}${NO_DESCRIPTION_SUFFIX}`;
+}
+
+export function treatmentOf(promptVersion: string): SessionTreatment {
+  const beforeDefinitions = VERSIONS_BEFORE_2_3.has(promptVersion);
+  return {
+    researcherDefinitions: !beforeDefinitions,
+    agentDescription: !beforeDefinitions && !promptVersion.endsWith(NO_DESCRIPTION_SUFFIX),
+  };
+}
 
 export const SURVEY_QUESTION_COUNT = 16;
 export const SURVEY_QUESTION_IDS: readonly string[] = Array.from(

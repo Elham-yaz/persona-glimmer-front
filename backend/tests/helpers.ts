@@ -53,7 +53,7 @@ export const api = () => {
 
 export interface SessionData {
   sessionId: string;
-  agent: { displayName: string };
+  agent: { displayName: string; description?: string };
   context: {
     id: number;
     code: string;
@@ -75,8 +75,13 @@ export function describeResponse(res: request.Response): string {
   return `status=${res.status} headers=${JSON.stringify(res.headers)} body=${res.text}`;
 }
 
+/**
+ * Creates a session the way the current frontend does: the request says that the client shows
+ * the agent description (`showsAgentDescription: true`). Pass `showsAgentDescription: false`
+ * (or use api().post directly) to act as a browser tab that still runs an older frontend.
+ */
 export async function createSession(body: Record<string, unknown> = {}): Promise<SessionData> {
-  const res = await api().post('/api/sessions').send(body);
+  const res = await api().post('/api/sessions').send({ showsAgentDescription: true, ...body });
   expect(res.status, describeResponse(res)).toBe(201);
   expect(res.body.success).toBe(true);
   return res.body.data as SessionData;

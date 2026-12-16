@@ -1,7 +1,8 @@
 import { randomUUID } from 'crypto';
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import pool, { closePool } from '../src/config/database';
-import { MAX_INTERACTIONS } from '../src/config/study';
+import { MAX_INTERACTIONS, PROMPT_VERSION } from '../src/config/study';
+import { AgentService, ChatMessage } from '../src/services/agent.service';
 import { OpenAIService } from '../src/services/openai.service';
 import { AgentUnavailableError } from '../src/utils/errors';
 import {
@@ -33,6 +34,41 @@ async function dbSession(sessionId: string) {
   return rows[0];
 }
 
+// What a participant is told about the agent they were assigned (prompt_version '2.3'): one
+// sentence about its emotional intelligence, one about its cognitive intelligence. Written here
+// as sentence halves, independently of src/config/agentProfiles.ts (which holds the four
+// two-sentence texts whole), so that the two spellings cross-check each other.
+const EI_SENTENCE: Record<string, string> = {
+  high: 'This agent is good at recognizing customers’ emotions and responding with empathy.',
+  low: 'This agent is not good at recognizing customers’ emotions or responding with empathy.',
+};
+const CI_SENTENCE: Record<string, string> = {
+  high: 'It is good at reasoning through problems and providing detailed explanations.',
+  low: 'It is not good at reasoning through problems or providing detailed explanations.',
+};
+
+function descriptionFor(emotionalIntelligence: string, cognitiveIntelligence: string): string {
+  return `${EI_SENTENCE[emotionalIntelligence]} ${CI_SENTENCE[cognitiveIntelligence]}`;
+}
+
+/** The description the session's own agent condition must be shown with, read from the database. */
+async function expectedDescription(sessionId: string): Promise<string> {
+  const { rows } = await pool.query(
+    `SELECT ac.emotional_intelligence, ac.cognitive_intelligence
+       FROM sessions s
+       JOIN agent_conditions ac ON ac.id = s.agent_condition_id
+      WHERE s.id = $1`,
+    [sessionId]
+  );
+  return descriptionFor(rows[0].emotional_intelligence, rows[0].cognitive_intelligence);
+}
+
+/** Exactly the keys of the session state that POST /api/sessions and GET /api/sessions/me return. */
+const STATE_KEYS = [
+  'agent', 'completionCode', 'context', 'interactionCount', 'isLocked', 'maxInteractions',
+  'messages', 'openingMessage', 'sessionId', 'surveyCompleted',
+];
+
 async function messageCount(sessionId: string): Promise<number> {
   const { rows } = await pool.query(
     'SELECT COUNT(*)::int AS n FROM session_messages WHERE session_id = $1',
@@ -42,14 +78,23 @@ async function messageCount(sessionId: string): Promise<number> {
 }
 
 describe('POST /api/sessions', () => {
-  it('creates a session with the contract shape and leaks nothing about the condition', async () => {
-    const res = await api().post('/api/sessions').send({ externalId: 'R_qualtrics123' });
+  it('creates a session with the contract shape; the participant description is the only thing it says about the condition', async () => {
+    // What the current frontend sends: the Qualtrics id, and that it shows the agent description.
+    const res = await api()
+      .post('/api/sessions')
+      .send({ externalId: 'R_qualtrics123', showsAgentDescription: true });
     expect(res.status).toBe(201);
     expect(res.body.success).toBe(true);
 
     const data = res.body.data;
+    expect(Object.keys(data).sort()).toEqual(STATE_KEYS);
     expect(data.sessionId).toMatch(UUID_RE);
-    expect(data.agent).toEqual({ displayName: 'AI agent' });
+    // The agent object is exactly the display name plus the two-sentence description of the
+    // assigned agent's type that the participant reads before the conversation starts.
+    expect(data.agent).toEqual({
+      displayName: 'AI agent',
+      description: await expectedDescription(data.sessionId),
+    });
     expect(Object.keys(data.context).sort()).toEqual(
       ['code', 'id', 'participantScenario', 'scenarioType', 'title'].sort()
     );
@@ -63,14 +108,20 @@ describe('POST /api/sessions', () => {
     expect(data.completionCode).toBeNull();
     expect(data.messages).toEqual([]);
 
+    // Everything else about the condition stays on the server: no level fields, no condition
+    // code or id, no agent policy, and none of the definitions the model is given.
     const raw = JSON.stringify(res.body).toLowerCase();
-    for (const forbidden of ['emotional', 'cognitive', 'hiei', 'loei', 'hici', 'loci', 'agentpolicy', 'agent_policy', 'policy:', 'agentconditionid']) {
+    for (const forbidden of [
+      'emotional', 'cognitive', 'intelligence', 'hiei', 'loei', 'hici', 'loci',
+      'agentpolicy', 'agent_policy', 'policy:', 'agentconditionid', 'agent_condition',
+      'de-escalation', 'edge cases', 'system_prompt', 'systemprompt',
+    ]) {
       expect(raw, `response must not contain "${forbidden}"`).not.toContain(forbidden);
     }
 
     const row = await dbSession(data.sessionId);
     expect(row.external_id).toBe('R_qualtrics123');
-    expect(row.prompt_version).toBe('2.2');
+    expect(row.prompt_version).toBe('2.3');
     expect(row.model).toBe('mock');
   });
 
@@ -79,10 +130,196 @@ describe('POST /api/sessions', () => {
     expect(res.status).toBe(201);
   });
 
+  it('a browser that does not say it shows the agent description gets no description and a stamp of its own', async () => {
+    // A tab that loaded the frontend before 2.3 sends no such field (and goes from Begin
+    // straight to the chat). The session works, but it must be distinguishable in the data.
+    for (const body of [{ externalId: 'R_stale_tab' }, { externalId: 'R_stale_tab', showsAgentDescription: false }]) {
+      const res = await api().post('/api/sessions').send(body);
+      expect(res.status, describeResponse(res)).toBe(201);
+      const data = res.body.data;
+      expect(Object.keys(data).sort()).toEqual(STATE_KEYS);
+      expect(data.agent).toEqual({ displayName: 'AI agent' });
+      expect(JSON.stringify(res.body)).not.toMatch(/This agent is|good at/);
+
+      const row = await dbSession(data.sessionId);
+      expect(row.prompt_version).toBe('2.3-no-intro');
+
+      // Never sent later either: not on resume, and not once the conversation has messages.
+      expect((await getMe(data.sessionId)).body.data.agent).toEqual({ displayName: 'AI agent' });
+      const sent = await sendMessage(data.sessionId, 'opening', data.openingMessage);
+      expect(sent.status, describeResponse(sent)).toBe(200);
+      expect((await getMe(data.sessionId)).body.data.agent).toEqual({ displayName: 'AI agent' });
+      expect((await dbSession(data.sessionId)).prompt_version).toBe('2.3-no-intro');
+    }
+  });
+
+  it('rejects a showsAgentDescription that is not a boolean', async () => {
+    const res = await api().post('/api/sessions').send({ showsAgentDescription: 'yes' });
+    expect(res.status).toBe(400);
+    expect(res.body.error.code).toBe('VALIDATION_ERROR');
+    expect(res.body.error.message).toContain('showsAgentDescription');
+
+    // Every problem is reported, and nothing is created. (This is also how a deploy can be
+    // checked from outside without creating a session: a backend from before 2.3 ignores the
+    // unknown field and reports only the externalId.)
+    const before = (await pool.query('SELECT count(*)::int AS n FROM sessions')).rows[0].n;
+    const both = await api().post('/api/sessions').send({ externalId: 12345, showsAgentDescription: 'probe' });
+    expect(both.status).toBe(400);
+    expect(both.body.error.message).toContain('externalId');
+    expect(both.body.error.message).toContain('showsAgentDescription');
+    expect((await pool.query('SELECT count(*)::int AS n FROM sessions')).rows[0].n).toBe(before);
+  });
+
   it('rejects an externalId longer than 100 characters', async () => {
     const res = await api().post('/api/sessions').send({ externalId: 'x'.repeat(101) });
     expect(res.status).toBe(400);
     expect(res.body.error.code).toBe('VALIDATION_ERROR');
+  });
+});
+
+describe('agent description shown to participants', () => {
+  afterEach(() => {
+    delete process.env.ALLOW_FORCED_ASSIGNMENT;
+  });
+
+  it('gives each of the four agent conditions its own two sentences, in every context, on creation and on resume', async () => {
+    const { rows: conditions } = await pool.query(
+      'SELECT id, code, emotional_intelligence, cognitive_intelligence FROM agent_conditions ORDER BY id'
+    );
+    expect(conditions.map((c) => c.code).sort()).toEqual(
+      ['hiEI_hiCI', 'hiEI_loCI', 'loEI_hiCI', 'loEI_loCI']
+    );
+
+    process.env.ALLOW_FORCED_ASSIGNMENT = 'true';
+    const shown = new Map<string, string>();
+    for (const condition of conditions) {
+      for (const contextId of [1, 2, 3]) {
+        const cell = `${condition.code} / context ${contextId}`;
+        const session = await createSession({
+          force: { agentConditionId: condition.id, contextId },
+        });
+        const row = await dbSession(session.sessionId);
+        expect(row.agent_condition_id, cell).toBe(condition.id);
+        expect(row.context_id, cell).toBe(contextId);
+
+        expect(session.agent, cell).toEqual({
+          displayName: 'AI agent',
+          description: descriptionFor(condition.emotional_intelligence, condition.cognitive_intelligence),
+        });
+
+        const resumed = await getMe(session.sessionId);
+        expect(resumed.status, describeResponse(resumed)).toBe(200);
+        expect(resumed.body.data.agent, cell).toEqual(session.agent);
+
+        shown.set(condition.code, session.agent.description ?? '(none)');
+      }
+    }
+
+    // The researchers' four texts, whole.
+    expect(Object.fromEntries(shown)).toEqual({
+      hiEI_hiCI:
+        'This agent is good at recognizing customers’ emotions and responding with empathy. It is good at reasoning through problems and providing detailed explanations.',
+      hiEI_loCI:
+        'This agent is good at recognizing customers’ emotions and responding with empathy. It is not good at reasoning through problems or providing detailed explanations.',
+      loEI_hiCI:
+        'This agent is not good at recognizing customers’ emotions or responding with empathy. It is good at reasoning through problems and providing detailed explanations.',
+      loEI_loCI:
+        'This agent is not good at recognizing customers’ emotions or responding with empathy. It is not good at reasoning through problems or providing detailed explanations.',
+    });
+  });
+});
+
+describe('the prompt handed to the model', () => {
+  afterEach(() => {
+    delete process.env.ALLOW_FORCED_ASSIGNMENT;
+    vi.restoreAllMocks();
+  });
+
+  /** Records what generateReply is given, then lets the (mock) model answer as usual. */
+  function recordModelInput(): ChatMessage[][] {
+    const seen: ChatMessage[][] = [];
+    const original = OpenAIService.generateReply.bind(OpenAIService);
+    vi.spyOn(OpenAIService, 'generateReply').mockImplementation(async (messages) => {
+      seen.push(messages);
+      return original(messages);
+    });
+    return seen;
+  }
+
+  async function referenceRows() {
+    const { rows: conditionRows } = await pool.query('SELECT * FROM agent_conditions ORDER BY id');
+    const { rows: contextRows } = await pool.query('SELECT * FROM contexts ORDER BY id');
+    const { rows: guardrailRows } = await pool.query('SELECT * FROM global_guardrails WHERE id = 1');
+    return { conditionRows, contextRows, guardrail: guardrailRows[0] };
+  }
+
+  it('is the session\'s own cell, for each of the 12 cells: its two definitions and its context, then the transcript', async () => {
+    const { conditionRows, contextRows, guardrail } = await referenceRows();
+    const seen = recordModelInput();
+
+    process.env.ALLOW_FORCED_ASSIGNMENT = 'true';
+    for (const conditionRow of conditionRows) {
+      for (const contextRow of contextRows) {
+        const cell = `${conditionRow.code} / ${contextRow.code}`;
+        const session = await createSession({
+          force: { agentConditionId: conditionRow.id, contextId: contextRow.id },
+        });
+        seen.length = 0;
+        const first = await sendMessage(session.sessionId, 'opening', session.openingMessage);
+        expect(first.status, describeResponse(first)).toBe(200);
+        expect(Object.keys(first.body.data).sort(), cell).toEqual(
+          ['agentMessage', 'interactionCount', 'isLocked', 'shouldShowSurvey', 'userMessage']
+        );
+        expect(seen, cell).toHaveLength(1);
+
+        const [system, ...rest] = seen[0];
+        expect(system.role).toBe('system');
+        expect(system.content, cell).toBe(AgentService.buildSystemPrompt(conditionRow, contextRow, guardrail, PROMPT_VERSION));
+        const ei = conditionRow.emotional_intelligence === 'high' ? 'High' : 'Low';
+        const ci = conditionRow.cognitive_intelligence === 'high' ? 'High' : 'Low';
+        expect(system.content, cell).toContain(`**Emotional Intelligence: ${ei}**\n- `);
+        expect(system.content, cell).toContain(`**Cognitive Intelligence: ${ci}**\n- `);
+        expect(system.content, cell).toContain('The two definitions below describe how you behave in every reply.');
+        expect(system.content, cell).toContain(`"${contextRow.title}"`);
+        expect(rest, cell).toEqual([{ role: 'user', content: session.openingMessage }]);
+      }
+    }
+  });
+
+  it('a session created under 2.2 keeps its agent and its stamp after the 2.3 backend takes over, and is not sent the description', async () => {
+    // What production holds at the moment of the deploy: a conversation that began under the
+    // previous version. Reproduced by re-stamping a session, which is all that distinguishes it.
+    const { conditionRows, contextRows, guardrail } = await referenceRows();
+    process.env.ALLOW_FORCED_ASSIGNMENT = 'true';
+    const session = await createSession({ force: { agentConditionId: 2, contextId: 2 } });
+    await pool.query("UPDATE sessions SET prompt_version = '2.2' WHERE id = $1", [session.sessionId]);
+
+    const resumed = await getMe(session.sessionId);
+    expect(resumed.status).toBe(200);
+    expect(resumed.body.data.agent).toEqual({ displayName: 'AI agent' });
+
+    const seen = recordModelInput();
+    await playInteractions(session, 2);
+    expect(seen).toHaveLength(2);
+
+    const conditionRow = conditionRows.find((row) => row.id === 2);
+    const contextRow = contextRows.find((row) => row.id === 2);
+    const legacyPrompt = AgentService.buildSystemPrompt(conditionRow, contextRow, guardrail, '2.2');
+    for (const messages of seen) {
+      expect(messages[0]).toEqual({ role: 'system', content: legacyPrompt });
+    }
+    // The previous wording, not the researchers' definitions.
+    expect(legacyPrompt).toContain('- You are warm, empathetic, and emotionally attuned');
+    expect(legacyPrompt).toContain('- Stick to basic scripts and standard responses');
+    expect(legacyPrompt).toContain('- Always provide actionable next steps when possible');
+    expect(legacyPrompt).not.toContain('The two definitions below');
+    expect(legacyPrompt).not.toContain('- Validates feelings');
+
+    // The stamp is written once, at creation: continuing the session does not touch it.
+    const row = await dbSession(session.sessionId);
+    expect(row.prompt_version).toBe('2.2');
+    expect(row.interaction_count).toBe(2);
+    expect((await getMe(session.sessionId)).body.data.agent).toEqual({ displayName: 'AI agent' });
   });
 });
 
@@ -109,7 +346,12 @@ describe('GET /api/sessions/me (resume)', () => {
     expect(res.status).toBe(200);
     const data = res.body.data;
     expect(data.sessionId).toBe(session.sessionId);
-    expect(data.agent).toEqual({ displayName: 'AI agent' });
+    expect(data.agent).toEqual({
+      displayName: 'AI agent',
+      description: await expectedDescription(session.sessionId),
+    });
+    expect(data.agent).toEqual(session.agent);
+    expect(Object.keys(data).sort()).toEqual(STATE_KEYS);
     expect(data.context).toEqual(session.context);
     expect(data.openingMessage).toBe(session.openingMessage);
     expect(data.maxInteractions).toBe(MAX_INTERACTIONS);

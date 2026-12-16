@@ -7,7 +7,23 @@ import { csvField, csvLine } from '../src/controllers/admin.controller';
 import { chooseBalancedCell, chooseRandomCell } from '../src/services/assignment.service';
 import { parseDatabaseTarget } from '../src/migrations/reset-database';
 import { generateCompletionCode } from '../src/utils/completionCode';
-import { PROMPT_VERSION, SURVEY_QUESTION_IDS } from '../src/config/study';
+import {
+  PROMPT_VERSION,
+  promptVersionForNewSession,
+  SURVEY_QUESTION_IDS,
+  treatmentOf,
+} from '../src/config/study';
+import {
+  COGNITIVE_INTELLIGENCE_DEFINITIONS,
+  describeAgentForParticipants,
+  EMOTIONAL_INTELLIGENCE_DEFINITIONS,
+} from '../src/config/agentProfiles';
+import {
+  LEGACY_COGNITIVE_INTELLIGENCE_GUIDANCE,
+  LEGACY_EMOTIONAL_INTELLIGENCE_GUIDANCE,
+  LEGACY_NEXT_STEPS_GUIDELINE,
+} from '../src/config/legacyAgentGuidance';
+import { AgentConditionModel } from '../src/models/AgentCondition';
 import {
   AGENT_DISPLAY_NAME,
   agentConditions,
@@ -56,7 +72,7 @@ const guardrails = { id: 1, title: 'G', content: 'GUARDRAIL CONTENT', created_at
 
 describe('AgentService.buildSystemPrompt', () => {
   it('assembles the sections in contract order', () => {
-    const prompt = AgentService.buildSystemPrompt(condition('high', 'low'), context, guardrails);
+    const prompt = AgentService.buildSystemPrompt(condition('high', 'low'), context, guardrails, PROMPT_VERSION);
     const order = [
       SHARED_SYSTEM_PROMPT_TEMPLATE,
       '## Your Intelligence Profile',
@@ -81,12 +97,13 @@ describe('AgentService.buildSystemPrompt', () => {
     expect(prompt).not.toContain('Topic-Specific Policy');
   });
 
-  it('uses the right guidance block for each of the four conditions', () => {
+  it('uses the right EI and CI heading for each of the four conditions', () => {
     for (const c of agentConditions) {
       const prompt = AgentService.buildSystemPrompt(
         condition(c.emotional_intelligence, c.cognitive_intelligence),
         context,
-        guardrails
+        guardrails,
+        PROMPT_VERSION
       );
       const ei = c.emotional_intelligence === 'high' ? 'High' : 'Low';
       const ci = c.cognitive_intelligence === 'high' ? 'High' : 'Low';
@@ -95,13 +112,193 @@ describe('AgentService.buildSystemPrompt', () => {
     }
   });
 
-  it('shared template contains no EI/CI wording (manipulation lives in the guidance blocks only)', () => {
+  // The researchers' definitions of each level, exactly as supplied on 2026-12-14 (their
+  // non-breaking hyphens written as plain hyphens). Typed out here on purpose, so that an edit
+  // to config/agentProfiles.ts cannot change the manipulation without failing a test.
+  const RESEARCHER_DEFINITIONS = {
+    lowEI:
+      'Minimal emotional acknowledgment; polite but emotionally flat; focuses on facts and rules; no de-escalation; may sound brisk (but not rude).',
+    highEI:
+      'Strong empathy + de-escalation; validates feelings; takes ownership; calming tone; reassures; still professional and policy-consistent.',
+    lowCI:
+      'Unstructured and general; asks broad, generic questions; does not explain reasons or cite policy; gives no specific items, amounts, or timeframes; does not anticipate edge cases or next steps; offers one generic solution; still polite and tries to resolve.',
+    highCI:
+      'Highly structured and efficient; quickly identifies what info is needed; applies policy precisely; anticipates edge cases; offers best resolution path and backup options; sets expectations and follow-up.',
+  };
+
+  /** "A; b; c." -> ["A", "B", "C"]: one clause per bullet, first letter capitalised, as in the prompt. */
+  const clausesOf = (definition: string): string[] =>
+    definition
+      .replace(/\.$/, '')
+      .split('; ')
+      .map((clause) => clause.charAt(0).toUpperCase() + clause.slice(1));
+
+  it('the EI and CI definitions are the researchers\' wording, one bullet per clause', () => {
+    expect(EMOTIONAL_INTELLIGENCE_DEFINITIONS.low).toEqual(clausesOf(RESEARCHER_DEFINITIONS.lowEI));
+    expect(EMOTIONAL_INTELLIGENCE_DEFINITIONS.high).toEqual(clausesOf(RESEARCHER_DEFINITIONS.highEI));
+    expect(COGNITIVE_INTELLIGENCE_DEFINITIONS.low).toEqual(clausesOf(RESEARCHER_DEFINITIONS.lowCI));
+    expect(COGNITIVE_INTELLIGENCE_DEFINITIONS.high).toEqual(clausesOf(RESEARCHER_DEFINITIONS.highCI));
+    expect(Object.keys(EMOTIONAL_INTELLIGENCE_DEFINITIONS).sort()).toEqual(['high', 'low']);
+    expect(Object.keys(COGNITIVE_INTELLIGENCE_DEFINITIONS).sort()).toEqual(['high', 'low']);
+  });
+
+  it('each condition\'s prompt carries exactly its own two definitions, and none of the other level\'s', () => {
+    const block = (title: string, clauses: readonly string[]) =>
+      [`**${title}**`, ...clauses.map((clause) => `- ${clause}`)].join('\n');
+
+    for (const c of agentConditions) {
+      const ei = c.emotional_intelligence;
+      const ci = c.cognitive_intelligence;
+      const otherEi = ei === 'high' ? 'low' : 'high';
+      const otherCi = ci === 'high' ? 'low' : 'high';
+      const prompt = AgentService.buildSystemPrompt(condition(ei, ci), context, guardrails, PROMPT_VERSION);
+
+      expect(prompt).toContain(
+        `## Your Intelligence Profile\nYou have ${ei} emotional intelligence and ${ci} cognitive intelligence. The two definitions below describe how you behave in every reply.\n\n` +
+          `${block(`Emotional Intelligence: ${ei === 'high' ? 'High' : 'Low'}`, EMOTIONAL_INTELLIGENCE_DEFINITIONS[ei])}\n\n` +
+          `${block(`Cognitive Intelligence: ${ci === 'high' ? 'High' : 'Low'}`, COGNITIVE_INTELLIGENCE_DEFINITIONS[ci])}\n\n` +
+          '## Global Guidelines'
+      );
+      for (const clause of [
+        ...EMOTIONAL_INTELLIGENCE_DEFINITIONS[otherEi],
+        ...COGNITIVE_INTELLIGENCE_DEFINITIONS[otherCi],
+      ]) {
+        expect(prompt, `${c.code} must not contain "${clause}"`).not.toContain(clause);
+      }
+    }
+  });
+
+  it('the Conversation Guidelines have seven bullets and no "next steps" line, and the retired guidance wording is gone', () => {
+    // The former general bullet "Always provide actionable next steps when possible" contradicted
+    // the low-CI definition ("does not anticipate edge cases or next steps") and was removed with
+    // prompt_version '2.3'. Guard against it, or wording of the retired guidance text, coming back.
+    // (The text outside the definitions, with the real seeds, is pinned in prompt-invariants.test.ts.)
+    for (const c of agentConditions) {
+      const prompt = AgentService.buildSystemPrompt(
+        condition(c.emotional_intelligence, c.cognitive_intelligence),
+        context,
+        guardrails,
+        PROMPT_VERSION
+      );
+      const guidelines = prompt.slice(prompt.indexOf('## Conversation Guidelines'));
+      expect(guidelines).not.toMatch(/next steps/i);
+      expect(guidelines.match(/^- /gm)).toHaveLength(7);
+      expect(prompt).not.toMatch(/You are warm, empathetic|You are direct and factual|Stick to basic scripts|data-driven, and analytical/);
+    }
+  });
+
+  it('participants are told the researchers\' two sentences about their agent, and nothing else about its type', () => {
+    // Exactly as supplied on 2026-12-14, in the order of the four conditions (ids 1-4).
+    const expected: Record<string, string> = {
+      hiEI_hiCI:
+        'This agent is good at recognizing customers’ emotions and responding with empathy. It is good at reasoning through problems and providing detailed explanations.',
+      hiEI_loCI:
+        'This agent is good at recognizing customers’ emotions and responding with empathy. It is not good at reasoning through problems or providing detailed explanations.',
+      loEI_hiCI:
+        'This agent is not good at recognizing customers’ emotions or responding with empathy. It is good at reasoning through problems and providing detailed explanations.',
+      loEI_loCI:
+        'This agent is not good at recognizing customers’ emotions or responding with empathy. It is not good at reasoning through problems or providing detailed explanations.',
+    };
+    expect(agentConditions.map((c) => c.code)).toEqual(Object.keys(expected));
+
+    for (const c of agentConditions) {
+      const description = describeAgentForParticipants(c.emotional_intelligence, c.cognitive_intelligence);
+      expect(description).toBe(expected[c.code]);
+
+      // The public shape is the display name plus that description: no levels, no code, no prompt.
+      const row = {
+        ...condition(c.emotional_intelligence, c.cognitive_intelligence),
+        id: c.id,
+        code: c.code,
+      };
+      const publicAgent = AgentConditionModel.toPublic(row, { withDescription: true });
+      expect(publicAgent).toEqual({ displayName: AGENT_DISPLAY_NAME, description: expected[c.code] });
+      expect(JSON.stringify(publicAgent)).not.toMatch(/hiEI|loEI|hiCI|loCI|emotional intelligence|cognitive intelligence|\bhigh\b|\blow\b/i);
+
+      // A session whose treatment has no description gets the display name and nothing else.
+      expect(AgentConditionModel.toPublic(row, { withDescription: false })).toEqual({
+        displayName: AGENT_DISPLAY_NAME,
+      });
+    }
+    expect(new Set(Object.values(expected)).size).toBe(4);
+  });
+
+  it('the stamp decides the treatment: definitions from 2.3 on, description unless the browser cannot show it', () => {
+    expect(PROMPT_VERSION).toBe('2.3');
+    expect(promptVersionForNewSession(true)).toBe('2.3');
+    expect(promptVersionForNewSession(false)).toBe('2.3-no-intro');
+    // Both stamps fit the column (sessions.prompt_version is VARCHAR(20)).
+    expect(promptVersionForNewSession(false).length).toBeLessThanOrEqual(20);
+
+    for (const earlier of ['2.0', '2.1', '2.2']) {
+      expect(treatmentOf(earlier), earlier).toEqual({ researcherDefinitions: false, agentDescription: false });
+    }
+    expect(treatmentOf('2.3')).toEqual({ researcherDefinitions: true, agentDescription: true });
+    expect(treatmentOf('2.3-no-intro')).toEqual({ researcherDefinitions: true, agentDescription: false });
+    // A later version keeps both unless it says otherwise.
+    expect(treatmentOf('2.4')).toEqual({ researcherDefinitions: true, agentDescription: true });
+    expect(treatmentOf('2.4-no-intro')).toEqual({ researcherDefinitions: true, agentDescription: false });
+  });
+
+  it('a session stamped 2.2 or earlier keeps the prompt it was created under; 2.3 and 2.3-no-intro get the definitions', () => {
+    for (const c of agentConditions) {
+      const ei = c.emotional_intelligence;
+      const ci = c.cognitive_intelligence;
+      const current = AgentService.buildSystemPrompt(condition(ei, ci), context, guardrails, PROMPT_VERSION);
+
+      for (const earlier of ['2.0', '2.1', '2.2']) {
+        const legacy = AgentService.buildSystemPrompt(condition(ei, ci), context, guardrails, earlier);
+        expect(legacy).toContain(
+          `## Your Intelligence Profile\nYou have ${ei} emotional intelligence and ${ci} cognitive intelligence.\n\n` +
+            `${LEGACY_EMOTIONAL_INTELLIGENCE_GUIDANCE[ei]}\n\n${LEGACY_COGNITIVE_INTELLIGENCE_GUIDANCE[ci]}\n\n## Global Guidelines`
+        );
+        expect(legacy).toContain(
+          `- Keep responses concise but complete (aim for 2-4 sentences)\n${LEGACY_NEXT_STEPS_GUIDELINE}\n- You MUST respond`
+        );
+        expect(legacy).not.toContain('The two definitions below');
+        for (const clause of [...EMOTIONAL_INTELLIGENCE_DEFINITIONS[ei], ...COGNITIVE_INTELLIGENCE_DEFINITIONS[ci]]) {
+          expect(legacy, `${c.code} ${earlier}: "${clause}"`).not.toContain(`- ${clause}\n`);
+        }
+        // Everything else is the same text as in the current prompt.
+        expect(legacy.slice(legacy.indexOf('## Global Guidelines'), legacy.indexOf('## Conversation Guidelines'))).toBe(
+          current.slice(current.indexOf('## Global Guidelines'), current.indexOf('## Conversation Guidelines'))
+        );
+        expect(legacy.slice(0, legacy.indexOf('## Your Intelligence Profile'))).toBe(
+          current.slice(0, current.indexOf('## Your Intelligence Profile'))
+        );
+      }
+
+      for (const stamp of ['2.3', '2.3-no-intro']) {
+        expect(AgentService.buildSystemPrompt(condition(ei, ci), context, guardrails, stamp), stamp).toBe(current);
+      }
+    }
+    expect(LEGACY_NEXT_STEPS_GUIDELINE).toBe('- Always provide actionable next steps when possible');
+  });
+
+  it('an agent condition with a level other than low or high fails loudly instead of losing its definition or description', () => {
+    const bad = (ei: string, ci: string) =>
+      ({ ...condition('low', 'low'), emotional_intelligence: ei, cognitive_intelligence: ci }) as ReturnType<typeof condition>;
+
+    for (const [ei, ci] of [['medium', 'low'], ['low', 'medium'], ['constructor', 'high'], ['High', 'low']]) {
+      for (const version of ['2.2', '2.3']) {
+        expect(() => AgentService.buildSystemPrompt(bad(ei, ci), context, guardrails, version), `${ei}/${ci} ${version}`).toThrow(
+          /Unknown (emotional|cognitive) intelligence level/
+        );
+      }
+      expect(() => AgentConditionModel.toPublic(bad(ei, ci), { withDescription: true }), `${ei}/${ci}`).toThrow(
+        /Unknown (emotional|cognitive) intelligence level/
+      );
+    }
+  });
+
+  it('shared template contains no EI/CI wording (in the prompt, the manipulation lives in the two definitions only)', () => {
     expect(SHARED_SYSTEM_PROMPT_TEMPLATE).not.toMatch(/emotional|cognitive|empath|analytical|warm/i);
   });
 
   it('the agent has no name: participants see "AI agent" and no prompt section introduces a human name', () => {
     // Researcher decision 2026-09-14 (prompt_version '2.2'): the former human name is gone.
-    expect(PROMPT_VERSION).toBe('2.2');
+    // It stays gone in '2.3' (2026-12-16: researchers' EI/CI definitions, agent description).
+    expect(PROMPT_VERSION).toBe('2.3');
     expect(AGENT_DISPLAY_NAME).toBe('AI agent');
     expect(SHARED_SYSTEM_PROMPT_TEMPLATE.startsWith('You are an AI customer support agent for the company')).toBe(true);
     expect(SHARED_SYSTEM_PROMPT_TEMPLATE).toContain('Speak in the first person, in natural, conversational English.');
@@ -124,7 +321,8 @@ describe('AgentService.buildSystemPrompt', () => {
         const prompt = AgentService.buildSystemPrompt(
           condition(c.emotional_intelligence, c.cognitive_intelligence),
           full,
-          real
+          real,
+          PROMPT_VERSION
         );
         expect(prompt).not.toMatch(FORMER_NAME_RE);
         expect(prompt).not.toMatch(humanName);
@@ -293,8 +491,9 @@ describe('small utilities', () => {
     expect(info.scenario_type).toBe('informational');
     expect(info.participant_scenario).toMatch(/^You /);
 
-    // The control context has no service failure, and the EI manipulation lives ONLY in the
-    // condition guidance blocks: the policy must carry no emotional-support directives and no
+    // The control context has no service failure, and in the prompt the EI manipulation lives
+    // ONLY in the EI definition (config/agentProfiles.ts) that services/agent.service.ts
+    // appends: the policy must carry no emotional-support directives and no
     // complaint-remediation vocabulary.
     expect(info.agent_policy).not.toMatch(/acknowledge|validate|empathi|reassur|apolog|refund|credit/i);
 
@@ -314,7 +513,8 @@ describe('small utilities', () => {
       const prompt = AgentService.buildSystemPrompt(
         condition(c.emotional_intelligence, c.cognitive_intelligence),
         infoContext,
-        guardrails
+        guardrails,
+        PROMPT_VERSION
       );
       expect(prompt).not.toMatch(meta);
       expect(prompt).toContain('## Reference Information\nFOOD DELIVERY SUPPORT — ORDER INFORMATION REFERENCE');

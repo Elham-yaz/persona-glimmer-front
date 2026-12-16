@@ -1,3 +1,14 @@
+import {
+  assertIntelligenceLevel,
+  COGNITIVE_INTELLIGENCE_DEFINITIONS,
+  EMOTIONAL_INTELLIGENCE_DEFINITIONS,
+} from '../config/agentProfiles';
+import {
+  LEGACY_COGNITIVE_INTELLIGENCE_GUIDANCE,
+  LEGACY_EMOTIONAL_INTELLIGENCE_GUIDANCE,
+  LEGACY_NEXT_STEPS_GUIDELINE,
+} from '../config/legacyAgentGuidance';
+import { treatmentOf } from '../config/study';
 import { AgentCondition, IntelligenceLevel } from '../models/AgentCondition';
 import { Context } from '../models/Context';
 import { GlobalGuardrail } from '../models/GlobalGuardrail';
@@ -12,24 +23,53 @@ export interface ChatMessage {
  * Prompt assembly (contract §6):
  *
  *   [condition.system_prompt_template]
- *   ## Your Intelligence Profile      <- EI block (low|high) + CI block (low|high)
+ *   ## Your Intelligence Profile      <- EI definition (low|high) + CI definition (low|high)
  *   ## Global Guidelines              <- global_guardrails.content
  *   ## Reference Information          <- context.agent_policy
  *   ## Conversation Guidelines        <- stay within context.title; first message = the situation;
  *                                        2-4 sentences; never say you cannot help
+ *
+ * The EI and CI definitions are the researchers' wording (config/agentProfiles.ts, from
+ * prompt_version '2.3'). They are the experimental manipulation, so the builder no longer adds
+ * an instruction of its own about next steps: the former Conversation Guidelines bullet "Always
+ * provide actionable next steps when possible" applied to all four agents and contradicted the
+ * low-CI definition ("does not anticipate edge cases or next steps"). Seeded text and the
+ * builder's 2-4 sentence bullet still overlap with the definitions in places
+ * (docs/ARCHITECTURE.md section 14, open item 8).
+ *
+ * The prompt follows the session's own prompt_version stamp (config/study.ts, treatmentOf). A
+ * session stamped '2.2' or earlier keeps, byte for byte, the profile block and the guidelines
+ * it was created under (config/legacyAgentGuidance.ts), so a conversation that was already
+ * running when '2.3' was deployed is not handed a different agent halfway through.
  */
 export class AgentService {
   static buildSystemPrompt(
     condition: AgentCondition,
     context: Context,
-    guardrails: GlobalGuardrail | null
+    guardrails: GlobalGuardrail | null,
+    // The session's own stamp. Required on purpose: a call that forgot it would silently build
+    // the newest prompt for a session that was created under an earlier one.
+    promptVersion: string
   ): string {
+    const { researcherDefinitions } = treatmentOf(promptVersion);
+    const ei = condition.emotional_intelligence;
+    const ci = condition.cognitive_intelligence;
+    assertIntelligenceLevel(ei, 'emotional intelligence');
+    assertIntelligenceLevel(ci, 'cognitive intelligence');
+
     let prompt = condition.system_prompt_template.trim();
 
     prompt += `\n\n## Your Intelligence Profile\n`;
-    prompt += `You have ${condition.emotional_intelligence} emotional intelligence and ${condition.cognitive_intelligence} cognitive intelligence.\n\n`;
-    prompt += `${this.getEmotionalIntelligenceGuidance(condition.emotional_intelligence)}\n\n`;
-    prompt += `${this.getCognitiveIntelligenceGuidance(condition.cognitive_intelligence)}\n\n`;
+    prompt += `You have ${ei} emotional intelligence and ${ci} cognitive intelligence.`;
+    if (researcherDefinitions) {
+      prompt += ` The two definitions below describe how you behave in every reply.\n\n`;
+      prompt += `${this.getEmotionalIntelligenceGuidance(ei)}\n\n`;
+      prompt += `${this.getCognitiveIntelligenceGuidance(ci)}\n\n`;
+    } else {
+      prompt += `\n\n`;
+      prompt += `${LEGACY_EMOTIONAL_INTELLIGENCE_GUIDANCE[ei]}\n\n`;
+      prompt += `${LEGACY_COGNITIVE_INTELLIGENCE_GUIDANCE[ci]}\n\n`;
+    }
 
     if (guardrails) {
       prompt += `## Global Guidelines\n${guardrails.content.trim()}\n\n`;
@@ -43,7 +83,9 @@ export class AgentService {
     prompt += `- Rely on the Reference Information above for every policy, record, or remedy you mention; do not invent details that are not supported by it\n`;
     prompt += `- If the customer raises something unrelated to this situation, politely steer the conversation back to it\n`;
     prompt += `- Keep responses concise but complete (aim for 2-4 sentences)\n`;
-    prompt += `- Always provide actionable next steps when possible\n`;
+    if (!researcherDefinitions) {
+      prompt += `${LEGACY_NEXT_STEPS_GUIDELINE}\n`;
+    }
     prompt += `- You MUST respond to every customer message; be conversational and natural, matching your intelligence profile\n`;
     prompt += `- Never say you cannot help or that you don't know — always provide a helpful response within the scope of this situation\n`;
 
@@ -70,45 +112,30 @@ export class AgentService {
     return messages;
   }
 
+  /** "**Emotional Intelligence: Low|High**" followed by the researchers' definition, one bullet per clause. */
   private static getEmotionalIntelligenceGuidance(level: IntelligenceLevel): string {
-    switch (level) {
-      case 'low':
-        return `**Emotional Intelligence: Low**
-- You are direct and factual in your communication
-- Focus on solving problems efficiently rather than emotional support
-- You may come across as less warm or empathetic
-- Prioritize accuracy and speed over emotional connection
-- Use straightforward language without emotional nuance`;
-      case 'high':
-        return `**Emotional Intelligence: High**
-- You are warm, empathetic, and emotionally attuned
-- Focus on understanding and validating customer feelings
-- Use emotionally intelligent language and show genuine care
-- Adapt your communication style to match the customer's emotional state
-- Prioritize making customers feel heard and valued`;
-      default:
-        return '';
-    }
+    return AgentService.formatDefinition(
+      'Emotional Intelligence',
+      level,
+      EMOTIONAL_INTELLIGENCE_DEFINITIONS[level]
+    );
   }
 
+  /** "**Cognitive Intelligence: Low|High**" followed by the researchers' definition, one bullet per clause. */
   private static getCognitiveIntelligenceGuidance(level: IntelligenceLevel): string {
-    switch (level) {
-      case 'low':
-        return `**Cognitive Intelligence: Low**
-- Provide simple, straightforward responses
-- Stick to basic scripts and standard responses
-- You may need to ask clarifying questions for complex issues
-- Focus on fundamental solutions rather than advanced problem-solving
-- Use simple language and avoid technical jargon`;
-      case 'high':
-        return `**Cognitive Intelligence: High**
-- You excel at understanding complex issues and providing detailed solutions
-- Provide precise, data-driven, and analytical responses
-- You can handle technical details and advanced problem-solving
-- Use sophisticated reasoning and comprehensive analysis
-- Offer detailed explanations and multiple solution approaches`;
-      default:
-        return '';
-    }
+    return AgentService.formatDefinition(
+      'Cognitive Intelligence',
+      level,
+      COGNITIVE_INTELLIGENCE_DEFINITIONS[level]
+    );
+  }
+
+  private static formatDefinition(
+    dimension: string,
+    level: IntelligenceLevel,
+    clauses: readonly string[]
+  ): string {
+    const label = level === 'high' ? 'High' : 'Low';
+    return [`**${dimension}: ${label}**`, ...clauses.map((clause) => `- ${clause}`)].join('\n');
   }
 }

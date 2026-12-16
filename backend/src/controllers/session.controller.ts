@@ -4,13 +4,14 @@ import { PoolClient } from 'pg';
 import { withTransaction } from '../config/database';
 import {
   MAX_INTERACTIONS,
-  PROMPT_VERSION,
+  promptVersionForNewSession,
   SURVEY_MAX_VALUE,
   SURVEY_MIN_VALUE,
   SURVEY_QUESTION_IDS,
+  treatmentOf,
 } from '../config/study';
 import { SessionRequest } from '../middleware/session.middleware';
-import { AgentConditionModel } from '../models/AgentCondition';
+import { AgentConditionModel, AgentConditionPublic } from '../models/AgentCondition';
 import { ContextModel } from '../models/Context';
 import { GlobalGuardrailModel } from '../models/GlobalGuardrail';
 import { Session, SessionModel } from '../models/Session';
@@ -36,6 +37,8 @@ export const createSessionSchema = z.object({
   body: z
     .object({
       externalId: z.string().max(100, 'externalId must be at most 100 characters').nullable().optional(),
+      // Sent as `true` by every frontend that shows the agent description before the chat.
+      showsAgentDescription: z.boolean().optional(),
       force: z
         .object({
           agentConditionId: z.number().int().min(1).max(4),
@@ -79,7 +82,7 @@ export const submitSurveySchema = z.object({
 
 export interface SessionState {
   sessionId: string;
-  agent: { displayName: string };
+  agent: AgentConditionPublic;
   context: {
     id: number;
     code: string;
@@ -120,7 +123,9 @@ async function buildSessionState(
 
   return {
     sessionId: session.id,
-    agent: AgentConditionModel.toPublic(condition),
+    agent: AgentConditionModel.toPublic(condition, {
+      withDescription: treatmentOf(session.prompt_version).agentDescription,
+    }),
     context: ContextModel.toPublic(context),
     openingMessage: context.participant_scenario,
     maxInteractions: MAX_INTERACTIONS,
@@ -209,6 +214,7 @@ export const createSession = async (
   try {
     const body = (req.body ?? {}) as {
       externalId?: string | null;
+      showsAgentDescription?: boolean;
       force?: { agentConditionId: number; contextId: number };
     };
 
@@ -217,7 +223,9 @@ export const createSession = async (
     const session = await AssignmentService.createAssignedSession({
       externalId,
       model: OpenAIService.getModelName(),
-      promptVersion: PROMPT_VERSION,
+      // The stamp records the treatment: a browser that does not show the agent description
+      // (an older frontend still open in a tab) gets a stamp of its own.
+      promptVersion: promptVersionForNewSession(body.showsAgentDescription === true),
       force: body.force,
     });
 
@@ -278,7 +286,14 @@ export const sendMessage = async (
       throw new Error(`Session ${session.id} references a missing agent condition or context`);
     }
 
-    const systemPrompt = AgentService.buildSystemPrompt(condition, context, guardrails);
+    // The prompt follows the session's own stamp, not the newest version: a conversation that
+    // began under an earlier version keeps its agent.
+    const systemPrompt = AgentService.buildSystemPrompt(
+      condition,
+      context,
+      guardrails,
+      session.prompt_version
+    );
     const promptMessages = AgentService.buildMessages(systemPrompt, history, content);
     let reply: AgentReply;
     try {

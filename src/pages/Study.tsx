@@ -6,23 +6,27 @@ import { ChatWindow } from '@/components/chat/ChatWindow';
 import { ScenarioPanel } from '@/components/layout/ScenarioPanel';
 import { SurveyScreen } from '@/components/survey/SurveyScreen';
 import { postChatSurveyInstruction, postChatSurveyQuestions } from '@/data/surveyQuestions';
+import { AGENT_INTRO_BURST_GAP_MS, AGENT_INTRO_START_DELAY_MS } from '@/lib/agentIntro';
 import { readEntryParams } from '@/lib/entryParams';
 import {
   clearSessionId,
   createClientMessageId,
   getErrorMessage,
   getSessionId,
+  hasAcknowledgedAgentIntro,
   hasErrorCode,
+  isSessionIdKeptInMemoryOnly,
+  rememberAgentIntroAcknowledged,
   sessionApi,
 } from '@/lib/api';
 import { useToast } from '@/hooks/use-toast';
 import type { ChatMessage, SessionState, SurveyResponse } from '@/types';
-import { AlertTriangle, Check, CheckCircle2, Copy, Loader2, MessageSquareText } from 'lucide-react';
+import { AlertTriangle, Bot, Check, CheckCircle2, Copy, Loader2, MessageSquareText } from 'lucide-react';
 
 /** Idempotency key for the auto-sent stimulus (docs/STUDY2_API.md §1). */
 const OPENING_CLIENT_MESSAGE_ID = 'opening';
 
-type View = 'loading' | 'landing' | 'chat' | 'survey' | 'completion' | 'error';
+type View = 'loading' | 'landing' | 'intro' | 'chat' | 'survey' | 'completion' | 'error';
 
 interface PendingSend {
   clientMessageId: string;
@@ -32,6 +36,19 @@ interface PendingSend {
 
 function sortBySequence(messages: ChatMessage[]): ChatMessage[] {
   return [...messages].sort((a, b) => a.sequence - b.sequence);
+}
+
+/**
+ * The description of the assigned agent's type that the participant is shown before the
+ * conversation starts, or null when there is nothing to show: the conversation already has
+ * messages or is over (a resumed session), or the backend sent no description (the session's
+ * treatment does not include one, or the backend predates prompt_version '2.3').
+ */
+function agentIntroDescription(state: SessionState): string | null {
+  if (state.isLocked || state.surveyCompleted) return null;
+  if ((state.messages ?? []).length > 0) return null;
+  const description = typeof state.agent?.description === 'string' ? state.agent.description.trim() : '';
+  return description || null;
 }
 
 export default function Study() {
@@ -54,7 +71,9 @@ export default function Study() {
 
   // Guards against StrictMode double-invocation / re-renders firing side effects twice.
   const bootstrappedRef = useRef(false);
-  const openingSentRef = useRef(false);
+  // Id of the session whose opening message this page load has already sent. Keyed by session,
+  // so a tab that is moved to another session (a re-sync, another tab) still starts that one.
+  const openingSentRef = useRef<string | null>(null);
 
   // ---------------------------------------------------------------------------
   // Session state → view
@@ -68,6 +87,11 @@ export default function Study() {
       setView('completion');
     } else if (state.isLocked) {
       setView('survey');
+    } else if (agentIntroDescription(state) && !hasAcknowledgedAgentIntro(state.sessionId)) {
+      // A conversation that has not started: the participant is first shown what kind of agent
+      // they were assigned. The scenario is sent only after they continue from that screen.
+      // Once they have (remembered for this tab), a reload returns to the chat instead.
+      setView('intro');
     } else {
       setView('chat');
     }
@@ -82,7 +106,7 @@ export default function Study() {
       setPendingSend(null);
       setSendError(null);
       setDraft('');
-      openingSentRef.current = false;
+      openingSentRef.current = null;
       setView('landing');
       if (reason) {
         toast({ title: 'Session not found', description: reason, variant: 'destructive' });
@@ -146,14 +170,48 @@ export default function Study() {
       const state = await sessionApi.create({
         externalId: entryParams.externalId,
         force: entryParams.force,
+        // This frontend shows the agent description before the chat (the intro view below).
+        // The backend stamps the session accordingly; an older frontend does not send this.
+        showsAgentDescription: true,
       });
-      openingSentRef.current = false;
+      openingSentRef.current = null;
       applySession(state);
     } catch (error: unknown) {
       toast({ title: 'Could not start the study', description: getErrorMessage(error), variant: 'destructive' });
     } finally {
       setIsStarting(false);
     }
+  };
+
+  // ---------------------------------------------------------------------------
+  // Agent intro → chat
+  // ---------------------------------------------------------------------------
+
+  /** Leaving the intro screen is what starts the conversation: the chat view sends the scenario. */
+  const handleStartConversation = () => {
+    if (!session) return;
+    const storedId = getSessionId();
+    if (storedId !== session.sessionId) {
+      // The stored session id is shared by all tabs of this browser, and it is no longer this
+      // tab's session. Requests from here would go to whatever session the browser holds now,
+      // whose agent is not the one described on this screen.
+      if (!storedId) {
+        // Nothing is stored any more (site data cleared, or another tab's session was lost).
+        resetToLanding('Your previous session could not be found. Please begin again.');
+        return;
+      }
+      // Another tab has started a different session: show that one (its own description first,
+      // if its conversation has not started) and say why the screen changed.
+      openingSentRef.current = null;
+      toast({
+        title: 'This study is open in another tab',
+        description: 'This tab now shows the session that was started there.',
+      });
+      void bootstrap();
+      return;
+    }
+    rememberAgentIntroAcknowledged(session.sessionId);
+    setView('chat');
   };
 
   // ---------------------------------------------------------------------------
@@ -202,12 +260,13 @@ export default function Study() {
     [refreshSession, resetToLanding]
   );
 
-  // Auto-send the scenario as the participant's first message exactly once (D4).
+  // Auto-send the scenario as the participant's first message exactly once (D4). Only the chat
+  // view does this, so nothing is sent while the agent intro screen is still showing.
   useEffect(() => {
     if (view !== 'chat' || !session) return;
     if (session.isLocked || session.surveyCompleted) return;
-    if (messages.length > 0 || openingSentRef.current) return;
-    openingSentRef.current = true;
+    if (messages.length > 0 || openingSentRef.current === session.sessionId) return;
+    openingSentRef.current = session.sessionId;
     const opening = (session.openingMessage || session.context.participantScenario || '').trim();
     if (!opening) return;
     void performSend(OPENING_CLIENT_MESSAGE_ID, opening, true);
@@ -295,12 +354,27 @@ export default function Study() {
   }
 
   if (view === 'completion') {
-    return <CompletionScreen code={completionCode} onRefresh={() => void refreshSession()} />;
+    return (
+      <CompletionScreen
+        code={completionCode}
+        onRefresh={() => void refreshSession()}
+        canBeShownAgain={!isSessionIdKeptInMemoryOnly()}
+      />
+    );
   }
 
   if (!session) {
-    // Defensive: chat/survey views always have a session.
+    // Defensive: intro/chat/survey views always have a session.
     return <LandingScreen onBegin={handleBegin} isStarting={isStarting} />;
+  }
+
+  if (view === 'intro') {
+    return (
+      <AgentIntroScreen
+        description={agentIntroDescription(session) ?? ''}
+        onStart={handleStartConversation}
+      />
+    );
   }
 
   if (view === 'survey') {
@@ -407,15 +481,101 @@ function LandingScreen({ onBegin, isStarting }: LandingScreenProps) {
 }
 
 // -----------------------------------------------------------------------------
+// Agent intro (between "Begin" and the conversation)
+// -----------------------------------------------------------------------------
+
+interface AgentIntroScreenProps {
+  /** The researchers' two sentences for the assigned agent, exactly as the API sent them. */
+  description: string;
+  onStart: () => void;
+}
+
+function AgentIntroScreen({ description, onStart }: AgentIntroScreenProps) {
+  const headingRef = useRef<HTMLParagraphElement>(null);
+  // Since when this screen has been in front of the participant (null once the tab has been
+  // reported hidden, until its return is reported or the button is pressed), and when its button
+  // was last pressed. See src/lib/agentIntro.ts for the two rules.
+  const visibleSinceRef = useRef<number | null>(null);
+  const lastPressRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    // Only time in a visible tab counts: the pause starts when the screen appears in a visible
+    // tab and starts again whenever the tab comes back to the front. 'pageshow' covers a page
+    // that the browser brings back from its back/forward cache.
+    const arm = () => {
+      visibleSinceRef.current = document.visibilityState === 'hidden' ? null : performance.now();
+    };
+    arm();
+    document.addEventListener('visibilitychange', arm);
+    window.addEventListener('pageshow', arm);
+    // Keyboard and screen-reader users land on the heading, so the description is read before
+    // the button is reached (the button that was focused, "Begin", no longer exists).
+    headingRef.current?.focus();
+    return () => {
+      document.removeEventListener('visibilitychange', arm);
+      window.removeEventListener('pageshow', arm);
+    };
+  }, []);
+
+  const handleStart = () => {
+    const now = performance.now();
+    const visibleSince = visibleSinceRef.current;
+    const lastPress = lastPressRef.current;
+    lastPressRef.current = now;
+    if (visibleSince === null) {
+      // The tab was last reported hidden, yet the button is being pressed, which nobody can do
+      // by hand in a hidden tab: this browser did not report that the tab came back. The pause
+      // starts with this press (which is ignored like any other early press), so the button
+      // can never stay dead.
+      visibleSinceRef.current = now;
+      return;
+    }
+    // Too soon after the screen came into view: a press that was meant for "Begin".
+    if (now - visibleSince < AGENT_INTRO_START_DELAY_MS) return;
+    // Part of a burst of presses that is still going on.
+    if (lastPress !== null && now - lastPress < AGENT_INTRO_BURST_GAP_MS) return;
+    onStart();
+  };
+
+  return (
+    <div className="min-h-screen bg-background flex items-center justify-center p-4">
+      <Card className="w-full max-w-lg shadow-card animate-fade-in">
+        <CardHeader className="text-center">
+          <div className="inline-flex items-center justify-center w-14 h-14 rounded-full bg-primary/10 mx-auto mb-3" aria-hidden="true">
+            <Bot className="w-7 h-7 text-primary" />
+          </div>
+          <CardTitle ref={headingRef} tabIndex={-1} className="text-2xl leading-tight outline-none">
+            About the AI agent you will chat with
+          </CardTitle>
+        </CardHeader>
+        <CardContent className="space-y-6">
+          <p className="text-base leading-relaxed text-foreground" data-testid="agent-description">
+            {description}
+          </p>
+          <Button onClick={handleStart} size="lg" className="w-full">
+            Start the conversation
+          </Button>
+        </CardContent>
+      </Card>
+    </div>
+  );
+}
+
+// -----------------------------------------------------------------------------
 // Completion
 // -----------------------------------------------------------------------------
 
 interface CompletionScreenProps {
   code: number | null;
   onRefresh: () => void;
+  /**
+   * False when this browser does not store the session (site data blocked): the code is then
+   * lost when the window is closed or reloaded, and the participant must be told so.
+   */
+  canBeShownAgain: boolean;
 }
 
-function CompletionScreen({ code, onRefresh }: CompletionScreenProps) {
+function CompletionScreen({ code, onRefresh, canBeShownAgain }: CompletionScreenProps) {
   const { toast } = useToast();
   const [copied, setCopied] = useState(false);
   const codeText = code !== null ? String(code) : '';
@@ -486,7 +646,14 @@ function CompletionScreen({ code, onRefresh }: CompletionScreenProps) {
             <p>
               Please return to the Qualtrics survey and enter this code where asked.
             </p>
-            <p>You may now close this window. If you reopen it, the same code will be shown again.</p>
+            {canBeShownAgain ? (
+              <p>You may now close this window. If you reopen it, the same code will be shown again.</p>
+            ) : (
+              <p>
+                Please enter the code before you close or reload this window: your browser does not store it, so it
+                cannot be shown again.
+              </p>
+            )}
           </div>
         </CardContent>
       </Card>

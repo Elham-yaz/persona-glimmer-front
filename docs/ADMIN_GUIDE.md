@@ -75,7 +75,11 @@ fetches the file with the key in a header and saves it as `study2-<type>-<YYYY-M
 | `surveys` | answered item | `id, session_id, agent_code, context_code, completion_code, question_id, response_value, created_at` |
 
 Notes for analysis:
-- Timestamps are ISO 8601 in UTC. Booleans are `true`/`false`.
+- Timestamps are ISO 8601 in UTC. Booleans are `true`/`false`. Dates in this guide and in the other
+  documents (2026-09-14, 2026-12-16) are US Eastern calendar dates of deploys; every `created_at`,
+  `locked_at` and `completed_at` in the exports and the date in an export file name are UTC, and the
+  dashboard shows your browser's local time, so an evening deploy in the US falls on the next UTC
+  day. Select a treatment by `prompt_version`, never by calendar date.
 - Fields are quoted per RFC 4180 (message content can contain commas, quotes and line breaks). A
   text field that starts with `=`, `+`, `-`, `@`, tab or CR is prefixed with a single quote so a
   spreadsheet will not evaluate it as a formula; strip that leading quote if you process the file
@@ -86,17 +90,80 @@ Notes for analysis:
   16-item instrument the researchers supplied on 2026-09-14) and in `src/data/surveyQuestions.ts`; ids are
   `post-1` ... `post-16`. Sessions whose `prompt_version` is `2.1` were collected before 2026-09-14 and
   answered the previous version-1.0 items under the same ids, so join the surveys export to the sessions
-  export on `session_id` and split on `prompt_version` before pooling responses. (Those sessions also
+  export (`session_id` in surveys = `id` in sessions) and split on `prompt_version` before pooling responses. (Those sessions also
   saw the agent under a human first name; since 2026-09-14 it is shown only as "AI agent".)
   `prompt_version` is stamped from code at session creation, whereas the display name, the prompt
   template and the item text come from the seeded tables, which change only when `npm run seed` is run
   on the production database. The backend deploy and that re-seed are separate steps, so a session
   created between them carries `2.2` but saw the old agent and items: compare `created_at` with the
   deploy and seed times and exclude anything in the gap (the study link should be paused across both).
+- **Prompt version 2.3** (deployed 2026-12-16 US Eastern; the UTC instants are in the deploy record
+  at the end of this section). `prompt_version` is written once, when the session is created, and
+  the session is served according to it until it ends, so the stamp says what the participant got:
+  - `2.3`: before the conversation the participant was shown a two-sentence description of the
+    assigned agent's type ("This agent is good / not good at recognizing customers' emotions ...
+    It is good / not good at reasoning through problems ..."; abbreviated here, exact texts in
+    `ARCHITECTURE.md` section 2), and the agent was prompted with the researchers' definitions of
+    each EI and CI level. The general guideline "Always provide actionable next steps when
+    possible" was also removed for all four agents.
+  - `2.3-no-intro`: the same agent as `2.3`, but the description was **not** shown. The session was
+    begun in a browser tab that had loaded the page before the new frontend was published and so
+    still ran the old one, which goes from Begin straight to the chat. Exclude these sessions, or
+    analyse them separately; do not pool them with `2.3`.
+  - `2.2`: the participant was told nothing about the agent's type and the agent ran on the
+    earlier guidance. This holds for the whole session, including a session that was still running
+    (or had been assigned but not yet started) when 2.3 was deployed: the new backend keeps
+    serving it the 2.2 wording and never sends it the description.
+
+  Split on `prompt_version` before pooling anything. Read the column as text and compare it with
+  the exact strings `"2.2"`, `"2.3"` and `"2.3-no-intro"` (in pandas `dtype={'prompt_version': str}`,
+  in R `colClasses`): a numeric or ordered comparison would lump `2.3-no-intro` in with `2.3`. The
+  messages and surveys exports carry no `prompt_version`; join them to the sessions export
+  (`session_id` in messages and surveys = `id` in sessions). No timestamp comparison is needed for
+  this deploy, with one precaution: around the
+  "backend live" time in the deploy record below, the old and the new backend process may both
+  have answered requests for a short while, and the old one ignores the stamp. A `2.3` session
+  with a message stored earlier than two minutes after that time may have received a reply built
+  with the 2.2 wording: look at such sessions, or exclude them. (A `2.2` session whose `created_at`
+  is later than that of the earliest `2.3` or `2.3-no-intro` session shows that both processes
+  were in fact answering.)
+- There is no column for the description screen. For a `2.3` session, the `created_at` of message 1
+  minus the session's `created_at` is the time from session creation to the storing of the first
+  exchange: the time until the press on "Start the conversation" that was accepted (the button
+  ignores presses until the screen has been in view for 1.5 seconds, and presses within 0.8 seconds
+  of another), plus the model's response time and any failed attempts or retries.
+  It bounds the time to that press from above. It is not the total time the description was
+  visible if the page was reloaded before the button was pressed. Messages 1 and 2 share one
+  timestamp.
 - `is_fallback` is always `false` in v2 (a failed model call persists nothing); the column exists for
   compatibility.
+- The dashboard's cell grid, and `balanced` assignment if it is ever switched on, count sessions
+  of every prompt version together (and zero-interaction and operator sessions). Follow the cell
+  counts of one version from the sessions export, filtered on `prompt_version`.
 - Sessions with `interaction_count = 0` are participants who pressed Begin but never received the
-  first reply (or duplicates from a retried session-create request); exclude them as you see fit.
+  first reply, or duplicates from a retried session-create request. From `prompt_version` `2.3`
+  they also include participants who read the description of their agent and left without
+  starting the conversation. That drop-out happens after the participant has been told the
+  condition, so do not drop these rows silently: report zero-interaction sessions over sessions
+  created, per `agent_code` and `context_code`. The data cannot separate the three cases, because
+  the description screen is not logged.
+- A participant who starts again (a private window, another browser, cleared site data) gets a new
+  session and possibly another agent, and since `2.3` is shown that agent's description as well.
+  When the study link passes `rid`, an `external_id` with more than one session that has messages
+  marks such a participant; decide in advance whether to keep their first session or exclude them.
+- Operator test sessions are not participants. Exclude every session whose `external_id` starts
+  with `t2-` (the 2026-09-14 production test, listed in `STUDY2_PROD_TEST_2026-09-14.md` §5,
+  together with the three sessions that test left with an empty `external_id`, listed there by
+  id, unless they have been deleted since) or `t3-` (the 2026-12-16 deploy tests, below). Tag future tests the same way: the tag has to be in
+  the link when the test is run (`?rid=t4-...`); it cannot be added afterwards.
+
+**Deploy record** (UTC, the time zone of the exports; the times are when the new version was first
+seen answering from outside, by polling every 10 to 30 seconds, so the real switch was slightly
+earlier):
+
+| Prompt version | Frontend published (Netlify) | Backend live (Render) | Operator test sessions to exclude |
+|---|---|---|---|
+| `2.3` | to be entered once the deploy has been verified | to be entered once the deploy has been verified | `external_id` starting with `t3-` |
 
 The same endpoints work from the command line, which is convenient for scheduled pulls:
 
@@ -125,8 +192,11 @@ should not have been. Never commit the key or put it in documentation.
   development bypass.
 - All admin routes share one rate limit of 100 requests per IP per 15 minutes; rejected keys count,
   which throttles brute-forcing.
-- The dashboard sees condition codes and EI/CI levels; participants never do (`POST /api/sessions`
-  and `GET /api/sessions/me` return only the neutral display name and the scenario).
+- The dashboard sees condition codes and EI/CI levels; participants never do. `POST /api/sessions`
+  and `GET /api/sessions/me` return the neutral display name, the scenario and, for sessions
+  stamped `2.3`, the two-sentence description of the assigned agent's type that the participant is
+  shown before the conversation -- which tells them, in words, whether the agent is good at empathy
+  and at reasoning.
 - The database stores no names, emails, IP addresses or user agents. The only participant-supplied
   identifiers are the optional `external_id` and the message text itself.
 

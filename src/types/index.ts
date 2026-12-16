@@ -15,9 +15,17 @@ export interface ChatMessage {
   createdAt: string;
 }
 
+/** Everything the API says about the assigned agent. Both fields are shown to participants. */
 export interface SessionAgent {
-  /** The only agent attribute ever shown to participants. */
+  /** Shown in the chat header and beside the agent's messages. */
   displayName: string;
+  /**
+   * The researchers' two sentences about the assigned agent's type, shown on a screen of its own
+   * after "Begin" and before the conversation starts. The backend sends it only for sessions
+   * whose treatment includes it (created under prompt_version '2.3' or later by a frontend that
+   * shows it); when it is absent that screen is skipped.
+   */
+  description?: string;
 }
 
 export type ScenarioType = 'utilitarian' | 'hedonic' | 'informational';
@@ -52,6 +60,12 @@ export interface ForcedAssignment {
 export interface CreateSessionRequest {
   externalId?: string;
   force?: ForcedAssignment;
+  /**
+   * Tells the backend that this frontend shows the agent description before the conversation.
+   * The backend stamps the session accordingly: without it (a browser tab still running a
+   * frontend that predates the description screen) the session is marked `-no-intro`.
+   */
+  showsAgentDescription?: boolean;
 }
 
 export interface SendMessageRequest {

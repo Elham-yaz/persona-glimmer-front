@@ -92,27 +92,68 @@ function storage(kind: 'local' | 'session'): Storage | null {
 /** localStorage key holding the participant's anonymous session id. */
 export const SESSION_STORAGE_KEY = 'study_session_id';
 
+// Copy of the session id for a browser that refuses localStorage (blocked site data, a full
+// quota, some private modes). It is set only when the write to storage did not take, so a
+// browser with working storage behaves exactly as before; it lasts for this page load only.
+// Without it such a participant was sent back to the landing page by the first request, and
+// each new Begin assigned (and, since the agent description screen, described) another agent.
+let memorySessionId: string | null = null;
+
 export const getSessionId = (): string | null => {
   try {
-    return storage('local')?.getItem(SESSION_STORAGE_KEY) ?? null;
+    const stored = storage('local')?.getItem(SESSION_STORAGE_KEY);
+    if (stored) return stored;
   } catch {
-    return null;
+    // fall through to the in-memory copy
   }
+  return memorySessionId;
 };
 
 export const setSessionId = (sessionId: string): void => {
+  memorySessionId = null;
   try {
-    storage('local')?.setItem(SESSION_STORAGE_KEY, sessionId);
+    const store = storage('local');
+    if (store) {
+      store.setItem(SESSION_STORAGE_KEY, sessionId);
+      if (store.getItem(SESSION_STORAGE_KEY) === sessionId) return;
+    }
   } catch {
-    // ignore — the session still works for this page load
+    // fall through to the in-memory copy
   }
+  memorySessionId = sessionId; // the session still works for this page load
 };
 
+/** True while the session id could not be stored and lives only in this page load. */
+export const isSessionIdKeptInMemoryOnly = (): boolean => memorySessionId !== null;
+
 export const clearSessionId = (): void => {
+  memorySessionId = null;
   try {
     storage('local')?.removeItem(SESSION_STORAGE_KEY);
   } catch {
     // ignore
+  }
+};
+
+// The participant has left the agent description screen of this session by pressing "Start the
+// conversation". Remembered for the tab (sessionStorage), so that a reload while the first
+// reply is still on its way returns to the chat instead of showing the description again after
+// the conversation has begun. A reload before that press shows the description as before.
+const INTRO_ACKNOWLEDGED_STORAGE = 'study_intro_acknowledged';
+
+export const hasAcknowledgedAgentIntro = (sessionId: string): boolean => {
+  try {
+    return storage('session')?.getItem(INTRO_ACKNOWLEDGED_STORAGE) === sessionId;
+  } catch {
+    return false;
+  }
+};
+
+export const rememberAgentIntroAcknowledged = (sessionId: string): void => {
+  try {
+    storage('session')?.setItem(INTRO_ACKNOWLEDGED_STORAGE, sessionId);
+  } catch {
+    // ignore — the description is then shown again after a reload
   }
 };
 
@@ -471,6 +512,7 @@ export const sessionApi = {
     const payload: CreateSessionRequest = {};
     if (request.externalId) payload.externalId = request.externalId.slice(0, 100);
     if (request.force) payload.force = request.force;
+    if (request.showsAgentDescription) payload.showsAgentDescription = true;
     const data = await apiRequest<SessionState>('/api/sessions', {
       method: 'POST',
       body: payload,

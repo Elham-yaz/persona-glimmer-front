@@ -1,7 +1,8 @@
 # Backend — Study 2 (single anonymous session)
 
 Express + PostgreSQL API for the research chat platform, v2. One anonymous session per participant:
-random assignment to one of 4 agent conditions x 3 contexts, 10 interactions, a 16-item post-chat
+random assignment to one of 4 agent conditions x 3 contexts, a two-sentence description of the
+assigned agent shown to the participant, 10 interactions, a 16-item post-chat
 survey, and a unique 5-digit completion code. The authoritative contract is
 [`docs/STUDY2_API.md`](../docs/STUDY2_API.md); the plan is [`docs/STUDY2_PLAN.md`](../docs/STUDY2_PLAN.md).
 
@@ -48,7 +49,7 @@ Participant (`Authorization: Bearer <sessionId>` for `/me/*`; unknown -> `401 SE
 
 | Endpoint | Notes |
 |---|---|
-| `POST /api/sessions` | Create a session (`{ externalId?, force? }`); 20/hour/IP. `force` honored only with `ALLOW_FORCED_ASSIGNMENT=true` |
+| `POST /api/sessions` | Create a session (`{ externalId?, showsAgentDescription?, force? }`); 60/hour/IP by default (`SESSION_CREATE_LIMIT_PER_HOUR`). A frontend that shows the agent description sends `showsAgentDescription: true`; without it the session is stamped `2.3-no-intro` and gets no description. `force` honored only with `ALLOW_FORCED_ASSIGNMENT=true` |
 | `GET /api/sessions/me` | Resume: full state incl. transcript |
 | `POST /api/sessions/me/messages` | `{ clientMessageId, content }`; idempotent per id; 30/min/session; `409 SESSION_LOCKED` at 10; `502 AGENT_UNAVAILABLE` persists nothing |
 | `POST /api/sessions/me/survey` | 16 responses `post-1..post-16`, values 1-7; `409 SESSION_NOT_LOCKED` before 10 interactions; idempotent, returns the unique code |
@@ -65,7 +66,9 @@ are gone and return 404.
 ```
 src/
   app.ts                 express app (exported, does not listen)   server.ts   listens + graceful shutdown
-  config/                database.ts (pool, withTransaction), openai.ts (lazy client), study.ts (constants/env switches)
+  config/                database.ts (pool, withTransaction), openai.ts (lazy client), study.ts (constants/env switches,
+                         prompt version and what each stamp means), agentProfiles.ts (EI/CI definitions, participant
+                         descriptions), legacyAgentGuidance.ts (guidance of prompt versions up to 2.2)
   middleware/            session.middleware.ts (Bearer session), validation, error handler
   controllers/routes/    session.*, admin.*
   models/                AgentCondition, Context, Session, SessionMessage, SessionSurveyResponse, SurveyQuestion, GlobalGuardrail
